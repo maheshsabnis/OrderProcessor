@@ -1,0 +1,1297 @@
+<!--
+  ASP.NET Core 9 TickerQ OrderProcessor - Blogger Article
+  Copy-paste this HTML into the Blogger HTML editor
+-->
+
+<h2>Building a Time-Based Order Processing Application with ASP.NET Core 9 and TickerQ</h2>
+
+<p>In this article, we will build a complete <strong>Order Processing Application</strong> using <strong>ASP.NET Core 9</strong> with <strong>TickerQ</strong> — a modern, source-generated background job scheduler for .NET. The application demonstrates how to accept orders through a web UI, store them in SQL Server, and automatically process them on a timed schedule using TickerQ's cron-based execution engine.</p>
+
+<h3>What is TickerQ?</h3>
+
+<p>TickerQ is a high-performance, modern job scheduler for .NET applications. Unlike traditional approaches such as <code>IHostedService</code> with <code>Timer</code>, or Hangfire, TickerQ leverages <strong>source generators</strong> at compile time — meaning zero runtime reflection, full AOT compatibility, and maximum performance.</p>
+
+<p>TickerQ supports two types of scheduled jobs:</p>
+<ul>
+  <li><strong>Time Tickers</strong> — One-off jobs scheduled to run at a specific future time.</li>
+  <li><strong>Cron Tickers</strong> — Recurring jobs defined using cron expressions (e.g., <code>*/1 * * * *</code> for every minute).</li>
+</ul>
+
+<p>Key features of TickerQ include:</p>
+<ul>
+  <li><strong>Source-generated function registration</strong> — No magic strings or runtime discovery. The <code>[TickerFunction]</code> attribute is processed at compile time.</li>
+  <li><strong>EF Core persistence</strong> — Job state is persisted to your database (SQL Server, PostgreSQL, SQLite, MySQL) using Entity Framework Core.</li>
+  <li><strong>Built-in dashboard</strong> — Real-time SignalR-based monitoring UI.</li>
+  <li><strong>First-class DI support</strong> — Constructor injection works naturally in ticker function classes.</li>
+  <li><strong>Multi-node coordination</strong> — Distributed locking via Redis for scaled-out deployments.</li>
+  <li><strong>Retry &amp; throttling</strong> — Configurable retry policies with backoff strategies.</li>
+</ul>
+
+<h3>Advantages of Using TickerQ</h3>
+
+<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse; width:100%; font-family:Segoe UI,sans-serif;">
+  <thead style="background-color:#4472C4; color:white;">
+    <tr>
+      <th>Feature</th>
+      <th>TickerQ</th>
+      <th>Traditional Timer/IHostedService</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Persistence</td>
+      <td>Built-in EF Core persistence</td>
+      <td>No persistence — jobs lost on restart</td>
+    </tr>
+    <tr>
+      <td>Scheduling</td>
+      <td>Cron expressions + one-off time-based</td>
+      <td>Manual Timer intervals only</td>
+    </tr>
+    <tr>
+      <td>Discovery</td>
+      <td>Source-generated at compile time</td>
+      <td>Manual registration required</td>
+    </tr>
+    <tr>
+      <td>AOT Ready</td>
+      <td>Yes — no reflection</td>
+      <td>Depends on implementation</td>
+    </tr>
+    <tr>
+      <td>Retry Logic</td>
+      <td>Built-in configurable retries</td>
+      <td>Must implement manually</td>
+    </tr>
+    <tr>
+      <td>Monitoring</td>
+      <td>Built-in SignalR dashboard</td>
+      <td>None</td>
+    </tr>
+    <tr>
+      <td>Multi-Node</td>
+      <td>Redis-based coordination</td>
+      <td>Not supported</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>Application Overview</h3>
+
+<p>Our <strong>OrderProcessor</strong> application implements the following workflow:</p>
+<ol>
+  <li>End users submit orders (single or batch) through Razor Views.</li>
+  <li>Orders are saved to SQL Server with status <strong>"Pending"</strong>.</li>
+  <li>TickerQ runs a scheduled cron job that reads all pending orders.</li>
+  <li>For each order, it checks: <strong>Is AdvancePaid &gt;= 35% of TotalAmount?</strong></li>
+  <li>If yes → <strong>Approved</strong>. If no → <strong>Rejected</strong>.</li>
+  <li>The updated status is saved to the database and reflected on the UI.</li>
+  <li>Approved/Rejected orders are skipped in subsequent scans.</li>
+</ol>
+
+<h3>Architecture Diagram</h3>
+
+<p><em>[Insert the architecture.png image here]</em></p>
+
+<div style="background:#f8f9fa; border:1px solid #dee2e6; padding:15px; border-radius:8px; margin:15px 0;">
+  <strong>Flow Explanation:</strong>
+  <ol>
+    <li><strong>Step 1:</strong> User submits order(s) via Razor form in the browser.</li>
+    <li><strong>Step 2:</strong> MVC OrderController saves order to SQL Server with Status = "Pending".</li>
+    <li><strong>Step 3:</strong> TickerQ's CronTickerEntity triggers the [TickerFunction] on the configured schedule.</li>
+    <li><strong>Step 4:</strong> The TickerFunction calls OrderProcessingService.</li>
+    <li><strong>Step 5:</strong> Service reads all pending orders from the database.</li>
+    <li><strong>Step 6:</strong> Applies the 35% advance rule — Approve or Reject each order.</li>
+    <li><strong>Step 7:</strong> Updated statuses are reflected on the UI after automatic page reload.</li>
+  </ol>
+</div>
+
+<h3>Prerequisites</h3>
+<ul>
+  <li>.NET 9 SDK</li>
+  <li>SQL Server (LocalDB or full instance)</li>
+  <li>Visual Studio 2022 / VS Code</li>
+  <li>EF Core CLI Tools (<code>dotnet tool install --global dotnet-ef</code>)</li>
+</ul>
+
+<hr/>
+
+<h2>Step-by-Step Implementation</h2>
+
+<h3>Step 1: Create the Project and Install NuGet Packages</h3>
+
+<p>Open a terminal and run:</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">dotnet new</span> webapi -n OrderProcessor --framework net9.0 --use-controllers
+<span style="color:#569cd6;">cd</span> OrderProcessor
+
+<span style="color:#6a9955;"># Install EF Core for SQL Server</span>
+<span style="color:#569cd6;">dotnet add package</span> Microsoft.EntityFrameworkCore.SqlServer
+<span style="color:#569cd6;">dotnet add package</span> Microsoft.EntityFrameworkCore.Tools
+<span style="color:#569cd6;">dotnet add package</span> Microsoft.EntityFrameworkCore.Design
+
+<span style="color:#6a9955;"># Install TickerQ and EF Core provider</span>
+<span style="color:#569cd6;">dotnet add package</span> TickerQ --version 9.*
+<span style="color:#569cd6;">dotnet add package</span> TickerQ.EntityFrameworkCore --version 9.*
+</pre>
+
+<p>The project file (<code>OrderProcessor.csproj</code>) should look like this:</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#808080;">&lt;</span><span style="color:#569cd6;">Project</span> <span style="color:#92caf4;">Sdk</span>=<span style="color:#ce9178;">"Microsoft.NET.Sdk.Web"</span><span style="color:#808080;">&gt;</span>
+
+  <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PropertyGroup</span><span style="color:#808080;">&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">TargetFramework</span><span style="color:#808080;">&gt;</span>net9.0<span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">TargetFramework</span><span style="color:#808080;">&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">Nullable</span><span style="color:#808080;">&gt;</span>enable<span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">Nullable</span><span style="color:#808080;">&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">ImplicitUsings</span><span style="color:#808080;">&gt;</span>enable<span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">ImplicitUsings</span><span style="color:#808080;">&gt;</span>
+  <span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">PropertyGroup</span><span style="color:#808080;">&gt;</span>
+
+  <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">ItemGroup</span><span style="color:#808080;">&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PackageReference</span> <span style="color:#92caf4;">Include</span>=<span style="color:#ce9178;">"Microsoft.EntityFrameworkCore.SqlServer"</span> <span style="color:#92caf4;">Version</span>=<span style="color:#ce9178;">"9.*"</span> <span style="color:#808080;">/&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PackageReference</span> <span style="color:#92caf4;">Include</span>=<span style="color:#ce9178;">"Microsoft.EntityFrameworkCore.Tools"</span> <span style="color:#92caf4;">Version</span>=<span style="color:#ce9178;">"9.*"</span> <span style="color:#808080;">/&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PackageReference</span> <span style="color:#92caf4;">Include</span>=<span style="color:#ce9178;">"Microsoft.EntityFrameworkCore.Design"</span> <span style="color:#92caf4;">Version</span>=<span style="color:#ce9178;">"9.*"</span> <span style="color:#808080;">/&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PackageReference</span> <span style="color:#92caf4;">Include</span>=<span style="color:#ce9178;">"TickerQ"</span> <span style="color:#92caf4;">Version</span>=<span style="color:#ce9178;">"9.*"</span> <span style="color:#808080;">/&gt;</span>
+    <span style="color:#808080;">&lt;</span><span style="color:#569cd6;">PackageReference</span> <span style="color:#92caf4;">Include</span>=<span style="color:#ce9178;">"TickerQ.EntityFrameworkCore"</span> <span style="color:#92caf4;">Version</span>=<span style="color:#ce9178;">"9.*"</span> <span style="color:#808080;">/&gt;</span>
+  <span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">ItemGroup</span><span style="color:#808080;">&gt;</span>
+
+<span style="color:#808080;">&lt;/</span><span style="color:#569cd6;">Project</span><span style="color:#808080;">&gt;</span>
+</pre>
+
+<h3>Step 2: Create the Project Folder Structure</h3>
+
+<p>Create the following folders inside the project:</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px;">
+mkdir Models Data Services Tickers Controllers
+mkdir Views Views\Order Views\Shared
+mkdir wwwroot wwwroot\css
+</pre>
+
+<h3>Step 3: Create the Order Model</h3>
+
+<p>File: <code>Models/Order.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> System.ComponentModel.DataAnnotations;
+<span style="color:#569cd6;">using</span> System.ComponentModel.DataAnnotations.Schema;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Models;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">Order</span>
+{
+    [<span style="color:#4ec9b0;">Key</span>]
+    [<span style="color:#4ec9b0;">DatabaseGenerated</span>(<span style="color:#4ec9b0;">DatabaseGeneratedOption</span>.Identity)]
+    <span style="color:#569cd6;">public int</span> OrderId { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Required</span>]
+    [<span style="color:#4ec9b0;">MaxLength</span>(<span style="color:#b5cea8;">100</span>)]
+    <span style="color:#569cd6;">public string</span> CustomerName { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = <span style="color:#569cd6;">string</span>.Empty;
+
+    [<span style="color:#4ec9b0;">Required</span>]
+    [<span style="color:#4ec9b0;">MaxLength</span>(<span style="color:#b5cea8;">200</span>)]
+    <span style="color:#569cd6;">public string</span> ItemName { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = <span style="color:#569cd6;">string</span>.Empty;
+
+    [<span style="color:#4ec9b0;">Range</span>(<span style="color:#b5cea8;">1</span>, <span style="color:#569cd6;">int</span>.MaxValue)]
+    <span style="color:#569cd6;">public int</span> Quantity { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Column</span>(TypeName = <span style="color:#ce9178;">"decimal(18,2)"</span>)]
+    <span style="color:#569cd6;">public decimal</span> UnitPrice { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Column</span>(TypeName = <span style="color:#ce9178;">"decimal(18,2)"</span>)]
+    <span style="color:#569cd6;">public decimal</span> TotalAmount { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Column</span>(TypeName = <span style="color:#ce9178;">"decimal(18,2)"</span>)]
+    <span style="color:#569cd6;">public decimal</span> AdvancePaid { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">MaxLength</span>(<span style="color:#b5cea8;">20</span>)]
+    <span style="color:#569cd6;">public string</span> OrderStatus { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = <span style="color:#ce9178;">"Pending"</span>;
+
+    <span style="color:#569cd6;">public</span> DateTime OrderDate { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = DateTime.Now;
+}
+</pre>
+
+<h3>Step 4: Create the Order DTO</h3>
+
+<p>File: <code>Models/OrderDto.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> System.ComponentModel.DataAnnotations;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Models;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">OrderDto</span>
+{
+    [<span style="color:#4ec9b0;">Required</span>]
+    [<span style="color:#4ec9b0;">MaxLength</span>(<span style="color:#b5cea8;">100</span>)]
+    <span style="color:#569cd6;">public string</span> CustomerName { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = <span style="color:#569cd6;">string</span>.Empty;
+
+    [<span style="color:#4ec9b0;">Required</span>]
+    [<span style="color:#4ec9b0;">MaxLength</span>(<span style="color:#b5cea8;">200</span>)]
+    <span style="color:#569cd6;">public string</span> ItemName { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; } = <span style="color:#569cd6;">string</span>.Empty;
+
+    [<span style="color:#4ec9b0;">Range</span>(<span style="color:#b5cea8;">1</span>, <span style="color:#569cd6;">int</span>.MaxValue)]
+    <span style="color:#569cd6;">public int</span> Quantity { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Range</span>(<span style="color:#b5cea8;">0.01</span>, <span style="color:#569cd6;">double</span>.MaxValue)]
+    <span style="color:#569cd6;">public decimal</span> UnitPrice { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+
+    [<span style="color:#4ec9b0;">Range</span>(<span style="color:#b5cea8;">0</span>, <span style="color:#569cd6;">double</span>.MaxValue)]
+    <span style="color:#569cd6;">public decimal</span> AdvancePaid { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+}
+</pre>
+
+<h3>Step 5: Create the AppDbContext</h3>
+
+<p>File: <code>Data/AppDbContext.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.EntityFrameworkCore;
+<span style="color:#569cd6;">using</span> OrderProcessor.Models;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Data;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">AppDbContext</span> : <span style="color:#4ec9b0;">DbContext</span>
+{
+    <span style="color:#569cd6;">public</span> AppDbContext(<span style="color:#4ec9b0;">DbContextOptions</span>&lt;<span style="color:#4ec9b0;">AppDbContext</span>&gt; options) : <span style="color:#569cd6;">base</span>(options) { }
+
+    <span style="color:#569cd6;">public</span> <span style="color:#4ec9b0;">DbSet</span>&lt;<span style="color:#4ec9b0;">Order</span>&gt; Orders { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+}
+</pre>
+
+<p><strong>Important:</strong> When using <code>UseApplicationDbContext&lt;AppDbContext&gt;</code> with TickerQ, the TickerQ tables (CronTickers, TimeTickers, CronTickerOccurrences) are automatically added to this same DbContext via the Model Customizer. This means a single <code>dotnet ef database update</code> creates both your application tables and TickerQ's operational store tables.</p>
+
+<h3>Step 6: Create the OrderProcessingService</h3>
+
+<p>This is the core business logic — shared between the TickerQ background ticker and the API endpoint.</p>
+
+<p>File: <code>Services/OrderProcessingService.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.EntityFrameworkCore;
+<span style="color:#569cd6;">using</span> Microsoft.Extensions.Logging;
+<span style="color:#569cd6;">using</span> OrderProcessor.Data;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Services;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">OrderProcessingService</span>
+{
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">AppDbContext</span> _context;
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">ILogger</span>&lt;<span style="color:#4ec9b0;">OrderProcessingService</span>&gt; _logger;
+
+    <span style="color:#569cd6;">public</span> OrderProcessingService(<span style="color:#4ec9b0;">AppDbContext</span> context,
+        <span style="color:#4ec9b0;">ILogger</span>&lt;<span style="color:#4ec9b0;">OrderProcessingService</span>&gt; logger)
+    {
+        _context = context;
+        _logger = logger;
+    }
+
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">ProcessingResult</span>&gt; ProcessPendingOrdersAsync(
+        CancellationToken cancellationToken = <span style="color:#569cd6;">default</span>)
+    {
+        _logger.LogInformation(<span style="color:#ce9178;">"Order Processing: Starting scan at {Time}"</span>, DateTime.Now);
+
+        <span style="color:#569cd6;">var</span> pendingOrders = <span style="color:#569cd6;">await</span> _context.Orders
+            .Where(o =&gt; o.OrderStatus == <span style="color:#ce9178;">"Pending"</span>)
+            .ToListAsync(cancellationToken);
+
+        <span style="color:#569cd6;">if</span> (pendingOrders.Count == <span style="color:#b5cea8;">0</span>)
+        {
+            _logger.LogInformation(<span style="color:#ce9178;">"Order Processing: No pending orders found."</span>);
+            <span style="color:#569cd6;">return new</span> ProcessingResult();
+        }
+
+        <span style="color:#569cd6;">int</span> approved = <span style="color:#b5cea8;">0</span>, rejected = <span style="color:#b5cea8;">0</span>;
+
+        <span style="color:#569cd6;">foreach</span> (<span style="color:#569cd6;">var</span> order <span style="color:#569cd6;">in</span> pendingOrders)
+        {
+            <span style="color:#569cd6;">decimal</span> requiredAdvance = order.TotalAmount * <span style="color:#b5cea8;">0.35m</span>;
+
+            <span style="color:#569cd6;">if</span> (order.AdvancePaid &gt;= requiredAdvance)
+            {
+                order.OrderStatus = <span style="color:#ce9178;">"Approved"</span>;
+                approved++;
+                _logger.LogInformation(
+                    <span style="color:#ce9178;">"Order {OrderId} APPROVED - Advance: {Advance:C}, Required: {Required:C}"</span>,
+                    order.OrderId, order.AdvancePaid, requiredAdvance);
+            }
+            <span style="color:#569cd6;">else</span>
+            {
+                order.OrderStatus = <span style="color:#ce9178;">"Rejected"</span>;
+                rejected++;
+                _logger.LogInformation(
+                    <span style="color:#ce9178;">"Order {OrderId} REJECTED - Advance: {Advance:C}, Required: {Required:C}"</span>,
+                    order.OrderId, order.AdvancePaid, requiredAdvance);
+            }
+        }
+
+        <span style="color:#569cd6;">await</span> _context.SaveChangesAsync(cancellationToken);
+
+        <span style="color:#569cd6;">return new</span> ProcessingResult { Approved = approved, Rejected = rejected };
+    }
+}
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">ProcessingResult</span>
+{
+    <span style="color:#569cd6;">public int</span> Approved { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+    <span style="color:#569cd6;">public int</span> Rejected { <span style="color:#569cd6;">get</span>; <span style="color:#569cd6;">set</span>; }
+    <span style="color:#569cd6;">public int</span> Total =&gt; Approved + Rejected;
+}
+</pre>
+
+<h3>Step 7: Create the TickerQ Ticker Function</h3>
+
+<p>This is the class that TickerQ discovers at compile time via the <code>[TickerFunction]</code> attribute. It delegates to the shared <code>OrderProcessingService</code>.</p>
+
+<p>File: <code>Tickers/OrderProcessingTicker.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.Extensions.DependencyInjection;
+<span style="color:#569cd6;">using</span> OrderProcessor.Services;
+<span style="color:#569cd6;">using</span> TickerQ.Utilities.Base;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Tickers;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">OrderProcessingTicker</span>
+{
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">IServiceScopeFactory</span> _scopeFactory;
+
+    <span style="color:#569cd6;">public</span> OrderProcessingTicker(<span style="color:#4ec9b0;">IServiceScopeFactory</span> scopeFactory)
+    {
+        _scopeFactory = scopeFactory;
+    }
+
+    [<span style="color:#4ec9b0;">TickerFunction</span>(<span style="color:#ce9178;">"ProcessPendingOrders"</span>)]
+    <span style="color:#569cd6;">public async</span> Task ProcessPendingOrders(
+        <span style="color:#4ec9b0;">TickerFunctionContext</span> context, CancellationToken cancellationToken)
+    {
+        <span style="color:#569cd6;">using var</span> scope = _scopeFactory.CreateScope();
+        <span style="color:#569cd6;">var</span> service = scope.ServiceProvider
+            .GetRequiredService&lt;<span style="color:#4ec9b0;">OrderProcessingService</span>&gt;();
+        <span style="color:#569cd6;">await</span> service.ProcessPendingOrdersAsync(cancellationToken);
+    }
+}
+</pre>
+
+<div style="background:#e7f3fe; border-left:4px solid #2196F3; padding:12px; margin:15px 0;">
+  <strong>Key Points:</strong>
+  <ul>
+    <li>The <code>[TickerFunction("ProcessPendingOrders")]</code> attribute registers this method with TickerQ's source generator.</li>
+    <li>The method receives a <code>TickerFunctionContext</code> (job metadata) and a <code>CancellationToken</code>.</li>
+    <li>We use <code>IServiceScopeFactory</code> to create a new DI scope, because the DbContext is scoped.</li>
+  </ul>
+</div>
+
+<h3>Step 8: Create the API Controller (OrdersController)</h3>
+
+<p>File: <code>Controllers/OrdersController.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.AspNetCore.Mvc;
+<span style="color:#569cd6;">using</span> Microsoft.EntityFrameworkCore;
+<span style="color:#569cd6;">using</span> OrderProcessor.Data;
+<span style="color:#569cd6;">using</span> OrderProcessor.Models;
+<span style="color:#569cd6;">using</span> OrderProcessor.Services;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Controllers;
+
+[<span style="color:#4ec9b0;">ApiController</span>]
+[<span style="color:#4ec9b0;">Route</span>(<span style="color:#ce9178;">"api/[controller]"</span>)]
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">OrdersController</span> : <span style="color:#4ec9b0;">ControllerBase</span>
+{
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">AppDbContext</span> _context;
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">OrderProcessingService</span> _processingService;
+
+    <span style="color:#569cd6;">public</span> OrdersController(<span style="color:#4ec9b0;">AppDbContext</span> context,
+        <span style="color:#4ec9b0;">OrderProcessingService</span> processingService)
+    {
+        _context = context;
+        _processingService = processingService;
+    }
+
+    <span style="color:#6a9955;">// POST: api/orders</span>
+    [<span style="color:#4ec9b0;">HttpPost</span>]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; CreateOrder([<span style="color:#4ec9b0;">FromBody</span>] <span style="color:#4ec9b0;">OrderDto</span> dto)
+    {
+        <span style="color:#569cd6;">var</span> order = <span style="color:#569cd6;">new</span> Order
+        {
+            CustomerName = dto.CustomerName,
+            ItemName = dto.ItemName,
+            Quantity = dto.Quantity,
+            UnitPrice = dto.UnitPrice,
+            TotalAmount = dto.Quantity * dto.UnitPrice,
+            AdvancePaid = dto.AdvancePaid,
+            OrderStatus = <span style="color:#ce9178;">"Pending"</span>,
+            OrderDate = DateTime.Now
+        };
+
+        _context.Orders.Add(order);
+        <span style="color:#569cd6;">await</span> _context.SaveChangesAsync();
+        <span style="color:#569cd6;">return</span> CreatedAtAction(<span style="color:#569cd6;">nameof</span>(GetOrder), <span style="color:#569cd6;">new</span> { id = order.OrderId }, order);
+    }
+
+    <span style="color:#6a9955;">// POST: api/orders/batch</span>
+    [<span style="color:#4ec9b0;">HttpPost</span>(<span style="color:#ce9178;">"batch"</span>)]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; CreateOrders([<span style="color:#4ec9b0;">FromBody</span>] List&lt;<span style="color:#4ec9b0;">OrderDto</span>&gt; dtos)
+    {
+        <span style="color:#569cd6;">var</span> orders = dtos.Select(dto =&gt; <span style="color:#569cd6;">new</span> Order
+        {
+            CustomerName = dto.CustomerName,
+            ItemName = dto.ItemName,
+            Quantity = dto.Quantity,
+            UnitPrice = dto.UnitPrice,
+            TotalAmount = dto.Quantity * dto.UnitPrice,
+            AdvancePaid = dto.AdvancePaid,
+            OrderStatus = <span style="color:#ce9178;">"Pending"</span>,
+            OrderDate = DateTime.Now
+        }).ToList();
+
+        _context.Orders.AddRange(orders);
+        <span style="color:#569cd6;">await</span> _context.SaveChangesAsync();
+        <span style="color:#569cd6;">return</span> Ok(<span style="color:#569cd6;">new</span> { Message = $<span style="color:#ce9178;">"{orders.Count} orders created."</span>, Orders = orders });
+    }
+
+    <span style="color:#6a9955;">// GET: api/orders</span>
+    [<span style="color:#4ec9b0;">HttpGet</span>]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; GetOrders()
+    {
+        <span style="color:#569cd6;">var</span> orders = <span style="color:#569cd6;">await</span> _context.Orders
+            .OrderByDescending(o =&gt; o.OrderDate).ToListAsync();
+        <span style="color:#569cd6;">return</span> Ok(orders);
+    }
+
+    <span style="color:#6a9955;">// GET: api/orders/{id}</span>
+    [<span style="color:#4ec9b0;">HttpGet</span>(<span style="color:#ce9178;">"{id}"</span>)]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; GetOrder(<span style="color:#569cd6;">int</span> id)
+    {
+        <span style="color:#569cd6;">var</span> order = <span style="color:#569cd6;">await</span> _context.Orders.FindAsync(id);
+        <span style="color:#569cd6;">if</span> (order == <span style="color:#569cd6;">null</span>)
+            <span style="color:#569cd6;">return</span> NotFound(<span style="color:#569cd6;">new</span> { Message = $<span style="color:#ce9178;">"Order {id} not found."</span> });
+        <span style="color:#569cd6;">return</span> Ok(order);
+    }
+
+    <span style="color:#6a9955;">// GET: api/orders/pending</span>
+    [<span style="color:#4ec9b0;">HttpGet</span>(<span style="color:#ce9178;">"pending"</span>)]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; GetPendingOrders()
+    {
+        <span style="color:#569cd6;">var</span> orders = <span style="color:#569cd6;">await</span> _context.Orders
+            .Where(o =&gt; o.OrderStatus == <span style="color:#ce9178;">"Pending"</span>)
+            .OrderBy(o =&gt; o.OrderDate).ToListAsync();
+        <span style="color:#569cd6;">return</span> Ok(orders);
+    }
+
+    <span style="color:#6a9955;">// POST: api/orders/process - Trigger processing from UI</span>
+    [<span style="color:#4ec9b0;">HttpPost</span>(<span style="color:#ce9178;">"process"</span>)]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; ProcessOrders()
+    {
+        <span style="color:#569cd6;">var</span> result = <span style="color:#569cd6;">await</span> _processingService.ProcessPendingOrdersAsync();
+        <span style="color:#569cd6;">return</span> Ok(result);
+    }
+}
+</pre>
+
+<h3>Step 9: Create the MVC Controller (OrderController)</h3>
+
+<p>This controller serves the Razor Views for the web UI.</p>
+
+<p>File: <code>Controllers/OrderController.cs</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.AspNetCore.Mvc;
+<span style="color:#569cd6;">using</span> Microsoft.EntityFrameworkCore;
+<span style="color:#569cd6;">using</span> OrderProcessor.Data;
+<span style="color:#569cd6;">using</span> OrderProcessor.Models;
+
+<span style="color:#569cd6;">namespace</span> OrderProcessor.Controllers;
+
+<span style="color:#569cd6;">public class</span> <span style="color:#4ec9b0;">OrderController</span> : <span style="color:#4ec9b0;">Controller</span>
+{
+    <span style="color:#569cd6;">private readonly</span> <span style="color:#4ec9b0;">AppDbContext</span> _context;
+
+    <span style="color:#569cd6;">public</span> OrderController(<span style="color:#4ec9b0;">AppDbContext</span> context) { _context = context; }
+
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; Index(<span style="color:#569cd6;">string</span> status = <span style="color:#ce9178;">"All"</span>)
+    {
+        <span style="color:#569cd6;">var</span> query = _context.Orders.AsQueryable();
+        <span style="color:#569cd6;">if</span> (status != <span style="color:#ce9178;">"All"</span>)
+            query = query.Where(o =&gt; o.OrderStatus == status);
+
+        <span style="color:#569cd6;">var</span> orders = <span style="color:#569cd6;">await</span> query.OrderByDescending(o =&gt; o.OrderDate).ToListAsync();
+
+        ViewBag.CurrentStatus = status;
+        ViewBag.StatusCounts = <span style="color:#569cd6;">new</span> Dictionary&lt;<span style="color:#569cd6;">string</span>, <span style="color:#569cd6;">int</span>&gt;
+        {
+            [<span style="color:#ce9178;">"All"</span>] = <span style="color:#569cd6;">await</span> _context.Orders.CountAsync(),
+            [<span style="color:#ce9178;">"Pending"</span>] = <span style="color:#569cd6;">await</span> _context.Orders.CountAsync(o =&gt; o.OrderStatus == <span style="color:#ce9178;">"Pending"</span>),
+            [<span style="color:#ce9178;">"Approved"</span>] = <span style="color:#569cd6;">await</span> _context.Orders.CountAsync(o =&gt; o.OrderStatus == <span style="color:#ce9178;">"Approved"</span>),
+            [<span style="color:#ce9178;">"Rejected"</span>] = <span style="color:#569cd6;">await</span> _context.Orders.CountAsync(o =&gt; o.OrderStatus == <span style="color:#ce9178;">"Rejected"</span>)
+        };
+        <span style="color:#569cd6;">return</span> View(orders);
+    }
+
+    <span style="color:#569cd6;">public</span> IActionResult Create() =&gt; View();
+
+    [<span style="color:#4ec9b0;">HttpPost</span>]
+    [<span style="color:#4ec9b0;">ValidateAntiForgeryToken</span>]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; Create(<span style="color:#4ec9b0;">OrderDto</span> dto)
+    {
+        <span style="color:#569cd6;">if</span> (!ModelState.IsValid) <span style="color:#569cd6;">return</span> View(dto);
+
+        <span style="color:#569cd6;">var</span> order = <span style="color:#569cd6;">new</span> Order
+        {
+            CustomerName = dto.CustomerName, ItemName = dto.ItemName,
+            Quantity = dto.Quantity, UnitPrice = dto.UnitPrice,
+            TotalAmount = dto.Quantity * dto.UnitPrice,
+            AdvancePaid = dto.AdvancePaid,
+            OrderStatus = <span style="color:#ce9178;">"Pending"</span>, OrderDate = DateTime.Now
+        };
+
+        _context.Orders.Add(order);
+        <span style="color:#569cd6;">await</span> _context.SaveChangesAsync();
+        TempData[<span style="color:#ce9178;">"Success"</span>] = $<span style="color:#ce9178;">"Order #{order.OrderId} created. Total: {order.TotalAmount:C}"</span>;
+        <span style="color:#569cd6;">return</span> RedirectToAction(<span style="color:#569cd6;">nameof</span>(Index));
+    }
+
+    <span style="color:#569cd6;">public</span> IActionResult BatchCreate() =&gt; View();
+
+    [<span style="color:#4ec9b0;">HttpPost</span>]
+    [<span style="color:#4ec9b0;">ValidateAntiForgeryToken</span>]
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; BatchCreate(List&lt;<span style="color:#4ec9b0;">OrderDto</span>&gt; orders)
+    {
+        <span style="color:#569cd6;">if</span> (orders == <span style="color:#569cd6;">null</span> || orders.Count == <span style="color:#b5cea8;">0</span>)
+        {
+            ModelState.AddModelError(<span style="color:#ce9178;">""</span>, <span style="color:#ce9178;">"Please add at least one order."</span>);
+            <span style="color:#569cd6;">return</span> View();
+        }
+        <span style="color:#569cd6;">var</span> newOrders = orders.Select(dto =&gt; <span style="color:#569cd6;">new</span> Order
+        {
+            CustomerName = dto.CustomerName, ItemName = dto.ItemName,
+            Quantity = dto.Quantity, UnitPrice = dto.UnitPrice,
+            TotalAmount = dto.Quantity * dto.UnitPrice,
+            AdvancePaid = dto.AdvancePaid,
+            OrderStatus = <span style="color:#ce9178;">"Pending"</span>, OrderDate = DateTime.Now
+        }).ToList();
+
+        _context.Orders.AddRange(newOrders);
+        <span style="color:#569cd6;">await</span> _context.SaveChangesAsync();
+        TempData[<span style="color:#ce9178;">"Success"</span>] = $<span style="color:#ce9178;">"{newOrders.Count} orders created successfully."</span>;
+        <span style="color:#569cd6;">return</span> RedirectToAction(<span style="color:#569cd6;">nameof</span>(Index));
+    }
+
+    <span style="color:#569cd6;">public async</span> Task&lt;<span style="color:#4ec9b0;">IActionResult</span>&gt; Details(<span style="color:#569cd6;">int</span> id)
+    {
+        <span style="color:#569cd6;">var</span> order = <span style="color:#569cd6;">await</span> _context.Orders.FindAsync(id);
+        <span style="color:#569cd6;">if</span> (order == <span style="color:#569cd6;">null</span>) <span style="color:#569cd6;">return</span> NotFound();
+        <span style="color:#569cd6;">return</span> View(order);
+    }
+}
+</pre>
+
+<h3>Step 10: Configure Program.cs</h3>
+
+<p>File: <code>Program.cs</code> — This is the application entry point where we wire up EF Core, TickerQ, and MVC.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+<span style="color:#569cd6;">using</span> Microsoft.EntityFrameworkCore;
+<span style="color:#569cd6;">using</span> OrderProcessor.Data;
+<span style="color:#569cd6;">using</span> OrderProcessor.Services;
+<span style="color:#569cd6;">using</span> TickerQ.DependencyInjection;
+<span style="color:#569cd6;">using</span> TickerQ.EntityFrameworkCore.Customizer;
+<span style="color:#569cd6;">using</span> TickerQ.EntityFrameworkCore.DependencyInjection;
+<span style="color:#569cd6;">using</span> TickerQ.Utilities.Entities;
+<span style="color:#569cd6;">using</span> TickerQ.Utilities.Interfaces.Managers;
+
+<span style="color:#569cd6;">var</span> builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddControllersWithViews();
+builder.Services.AddOpenApi();
+
+<span style="color:#6a9955;">// EF Core with SQL Server</span>
+builder.Services.AddDbContext&lt;<span style="color:#4ec9b0;">AppDbContext</span>&gt;(options =&gt;
+    options.UseSqlServer(builder.Configuration.GetConnectionString(<span style="color:#ce9178;">"AppDb"</span>)));
+
+<span style="color:#6a9955;">// Register order processing service</span>
+builder.Services.AddScoped&lt;<span style="color:#4ec9b0;">OrderProcessingService</span>&gt;();
+
+<span style="color:#6a9955;">// Register TickerQ with EF Core persistence using the application DbContext</span>
+builder.Services.AddTickerQ(options =&gt;
+{
+    options.AddOperationalStore(efOptions =&gt;
+    {
+        efOptions.UseApplicationDbContext&lt;<span style="color:#4ec9b0;">AppDbContext</span>&gt;(
+            <span style="color:#4ec9b0;">ConfigurationType</span>.UseModelCustomizer);
+    });
+});
+
+<span style="color:#569cd6;">var</span> app = builder.Build();
+
+<span style="color:#6a9955;">// Apply migrations on startup</span>
+<span style="color:#569cd6;">using</span> (<span style="color:#569cd6;">var</span> scope = app.Services.CreateScope())
+{
+    <span style="color:#569cd6;">var</span> appDb = scope.ServiceProvider.GetRequiredService&lt;<span style="color:#4ec9b0;">AppDbContext</span>&gt;();
+    appDb.Database.Migrate();
+
+    <span style="color:#6a9955;">// Schedule the cron ticker for order processing</span>
+    <span style="color:#569cd6;">var</span> cronManager = scope.ServiceProvider
+        .GetRequiredService&lt;<span style="color:#4ec9b0;">ICronTickerManager</span>&lt;<span style="color:#4ec9b0;">CronTickerEntity</span>&gt;&gt;();
+    <span style="color:#569cd6;">try</span>
+    {
+        <span style="color:#569cd6;">await</span> cronManager.AddAsync(<span style="color:#569cd6;">new</span> CronTickerEntity
+        {
+            Function = <span style="color:#ce9178;">"ProcessPendingOrders"</span>,
+            Expression = <span style="color:#ce9178;">"*/1 * * * *"</span>,
+            IsEnabled = <span style="color:#569cd6;">true</span>
+        });
+        Console.WriteLine(<span style="color:#ce9178;">"TickerQ: Cron ticker scheduled."</span>);
+    }
+    <span style="color:#569cd6;">catch</span>
+    {
+        Console.WriteLine(<span style="color:#ce9178;">"TickerQ: Cron ticker already registered."</span>);
+    }
+}
+
+<span style="color:#569cd6;">if</span> (app.Environment.IsDevelopment())
+    app.MapOpenApi();
+
+app.UseStaticFiles();
+app.UseRouting();
+app.UseAuthorization();
+app.UseTickerQ();
+
+app.MapControllerRoute(
+    name: <span style="color:#ce9178;">"default"</span>,
+    pattern: <span style="color:#ce9178;">"{controller=Order}/{action=Index}/{id?}"</span>);
+app.MapControllers();
+
+app.Run();
+</pre>
+
+<h3>Step 11: Configure appsettings.json</h3>
+
+<p>File: <code>appsettings.json</code></p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+{
+  <span style="color:#9cdcfe;">"Logging"</span>: {
+    <span style="color:#9cdcfe;">"LogLevel"</span>: {
+      <span style="color:#9cdcfe;">"Default"</span>: <span style="color:#ce9178;">"Information"</span>,
+      <span style="color:#9cdcfe;">"Microsoft.AspNetCore"</span>: <span style="color:#ce9178;">"Warning"</span>
+    }
+  },
+  <span style="color:#9cdcfe;">"AllowedHosts"</span>: <span style="color:#ce9178;">"*"</span>,
+  <span style="color:#9cdcfe;">"ConnectionStrings"</span>: {
+    <span style="color:#9cdcfe;">"AppDb"</span>: <span style="color:#ce9178;">"Server=.;Database=OrderProcessorDb;Trusted_Connection=True;TrustServerCertificate=True;"</span>
+  }
+}
+</pre>
+
+<hr/>
+
+<h2>Step 12: Create the Razor Views</h2>
+
+<h3>12a. Views/_ViewImports.cshtml</h3>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px;">
+@using OrderProcessor.Models
+@addTagHelper *, Microsoft.AspNetCore.Mvc.TagHelpers
+</pre>
+
+<h3>12b. Views/_ViewStart.cshtml</h3>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px;">
+@{
+    Layout = "_Layout";
+}
+</pre>
+
+<h3>12c. Views/Shared/_Layout.cshtml</h3>
+
+<p>The shared layout provides Bootstrap 5 styling, navigation bar, and success alert rendering.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+&lt;!DOCTYPE html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+    &lt;meta charset="utf-8" /&gt;
+    &lt;meta name="viewport" content="width=device-width, initial-scale=1.0" /&gt;
+    &lt;title&gt;@ViewData["Title"] - OrderProcessor&lt;/title&gt;
+    &lt;link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet" /&gt;
+    &lt;link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
+          rel="stylesheet" /&gt;
+    &lt;style&gt;
+        .badge-pending { background-color: #ffc107; color: #000; }
+        .badge-approved { background-color: #198754; }
+        .badge-rejected { background-color: #dc3545; }
+        .stat-card { border-left: 4px solid; }
+        .stat-card.all { border-color: #0d6efd; }
+        .stat-card.pending { border-color: #ffc107; }
+        .stat-card.approved { border-color: #198754; }
+        .stat-card.rejected { border-color: #dc3545; }
+    &lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+    &lt;nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-4"&gt;
+        &lt;div class="container"&gt;
+            &lt;a class="navbar-brand" asp-controller="Order" asp-action="Index"&gt;
+                &lt;i class="bi bi-box-seam"&gt;&lt;/i&gt; OrderProcessor
+            &lt;/a&gt;
+            &lt;div class="collapse navbar-collapse" id="navbarNav"&gt;
+                &lt;ul class="navbar-nav ms-auto"&gt;
+                    &lt;li class="nav-item"&gt;
+                        &lt;a class="nav-link" asp-controller="Order" asp-action="Index"&gt;
+                            &lt;i class="bi bi-list-ul"&gt;&lt;/i&gt; All Orders&lt;/a&gt;
+                    &lt;/li&gt;
+                    &lt;li class="nav-item"&gt;
+                        &lt;a class="nav-link" asp-controller="Order" asp-action="Create"&gt;
+                            &lt;i class="bi bi-plus-circle"&gt;&lt;/i&gt; New Order&lt;/a&gt;
+                    &lt;/li&gt;
+                    &lt;li class="nav-item"&gt;
+                        &lt;a class="nav-link" asp-controller="Order" asp-action="BatchCreate"&gt;
+                            &lt;i class="bi bi-stack"&gt;&lt;/i&gt; Batch Orders&lt;/a&gt;
+                    &lt;/li&gt;
+                &lt;/ul&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+    &lt;/nav&gt;
+    &lt;div class="container"&gt;
+        @if (TempData["Success"] != null)
+        {
+            &lt;div class="alert alert-success alert-dismissible fade show"&gt;
+                &lt;i class="bi bi-check-circle-fill"&gt;&lt;/i&gt; @TempData["Success"]
+                &lt;button type="button" class="btn-close" data-bs-dismiss="alert"&gt;&lt;/button&gt;
+            &lt;/div&gt;
+        }
+        @RenderBody()
+    &lt;/div&gt;
+    &lt;script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"&gt;&lt;/script&gt;
+    @await RenderSectionAsync("Scripts", required: false)
+&lt;/body&gt;
+&lt;/html&gt;
+</pre>
+
+<h3>12d. Views/Order/Index.cshtml — Order Dashboard with TickerQ Progress Bar</h3>
+
+<p>This is the main view. It shows status dashboard cards, a <strong>TickerQ processing progress bar</strong> with countdown timer, and the orders table. When the timer completes, it calls <code>POST /api/orders/process</code> to trigger server-side processing, then reloads the page.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+@model List&lt;Order&gt;
+@{
+    ViewData["Title"] = "Orders";
+    var statusCounts = ViewBag.StatusCounts as Dictionary&lt;string, int&gt;;
+    var currentStatus = ViewBag.CurrentStatus as string;
+    var hasPending = statusCounts != null &amp;&amp; statusCounts["Pending"] &gt; 0;
+}
+
+<span style="color:#6a9955;">&lt;!-- TickerQ Processing Progress Bar (visible only when pending orders exist) --&gt;</span>
+@if (hasPending)
+{
+    &lt;div class="card border-warning mb-4 shadow-sm"&gt;
+        &lt;div class="card-body py-3"&gt;
+            &lt;div class="d-flex align-items-center mb-2"&gt;
+                &lt;i class="bi bi-gear-wide-connected fs-4 text-warning me-2 spinner-icon"&gt;&lt;/i&gt;
+                &lt;div&gt;
+                    &lt;strong&gt;TickerQ Order Processing&lt;/strong&gt;
+                    &lt;span class="text-muted ms-2"&gt;
+                        @statusCounts!["Pending"] pending order(s) awaiting processing
+                    &lt;/span&gt;
+                &lt;/div&gt;
+                &lt;div class="ms-auto text-end"&gt;
+                    &lt;small class="text-muted"&gt;Next scan in: &lt;/small&gt;
+                    &lt;span class="badge bg-warning text-dark fs-6" id="countdown"&gt;--:--&lt;/span&gt;
+                &lt;/div&gt;
+            &lt;/div&gt;
+            &lt;div class="progress" style="height: 8px;"&gt;
+                &lt;div class="progress-bar progress-bar-striped progress-bar-animated bg-warning"
+                     id="progressBar" role="progressbar" style="width: 0%"&gt;&lt;/div&gt;
+            &lt;/div&gt;
+            &lt;small class="text-muted mt-1 d-block"&gt;
+                TickerQ scans every 15 seconds.
+                Orders with Advance &gt;= 35% of Total will be Approved, otherwise Rejected.
+            &lt;/small&gt;
+        &lt;/div&gt;
+    &lt;/div&gt;
+}
+
+<span style="color:#6a9955;">&lt;!-- Status Dashboard Cards --&gt;</span>
+&lt;div class="row mb-4"&gt;
+    @foreach (var item in new[] {
+        ("All", "collection", "text-primary", "all"),
+        ("Pending", "clock-history", "text-warning", "pending"),
+        ("Approved", "check-circle", "text-success", "approved"),
+        ("Rejected", "x-circle", "text-danger", "rejected") })
+    {
+        &lt;div class="col-md-3"&gt;
+            &lt;div class="card stat-card @item.Item4 shadow-sm"&gt;
+                &lt;div class="card-body py-2"&gt;
+                    &lt;div class="d-flex justify-content-between align-items-center"&gt;
+                        &lt;div&gt;
+                            &lt;div class="text-muted small"&gt;@item.Item1&lt;/div&gt;
+                            &lt;div class="fs-4 fw-bold"&gt;@statusCounts![item.Item1]&lt;/div&gt;
+                        &lt;/div&gt;
+                        &lt;i class="bi bi-@item.Item2 fs-2 @item.Item3"&gt;&lt;/i&gt;
+                    &lt;/div&gt;
+                &lt;/div&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+    }
+&lt;/div&gt;
+
+<span style="color:#6a9955;">&lt;!-- Orders Table with Status Filter --&gt;</span>
+&lt;div class="card shadow-sm"&gt;
+    &lt;div class="card-header bg-white d-flex justify-content-between align-items-center"&gt;
+        &lt;h5 class="mb-0"&gt;&lt;i class="bi bi-table"&gt;&lt;/i&gt; Orders&lt;/h5&gt;
+        &lt;div&gt;
+            @foreach (var s in new[] { "All", "Pending", "Approved", "Rejected" })
+            {
+                &lt;a asp-action="Index" asp-route-status="@s"
+                   class="btn btn-sm @(currentStatus == s ? "btn-primary" : "btn-outline-secondary") me-1"&gt;
+                    @s
+                &lt;/a&gt;
+            }
+        &lt;/div&gt;
+    &lt;/div&gt;
+    &lt;div class="card-body p-0"&gt;
+        @if (Model.Count == 0)
+        {
+            &lt;div class="text-center py-5 text-muted"&gt;
+                &lt;i class="bi bi-inbox fs-1"&gt;&lt;/i&gt;
+                &lt;p class="mt-2"&gt;No orders found.&lt;/p&gt;
+                &lt;a asp-action="Create" class="btn btn-primary btn-sm"&gt;Create First Order&lt;/a&gt;
+            &lt;/div&gt;
+        }
+        else
+        {
+            &lt;div class="table-responsive"&gt;
+                &lt;table class="table table-hover mb-0 align-middle"&gt;
+                    &lt;thead class="table-light"&gt;
+                        &lt;tr&gt;
+                            &lt;th&gt;#&lt;/th&gt;&lt;th&gt;Customer&lt;/th&gt;&lt;th&gt;Item&lt;/th&gt;
+                            &lt;th class="text-center"&gt;Qty&lt;/th&gt;
+                            &lt;th class="text-end"&gt;Unit Price&lt;/th&gt;
+                            &lt;th class="text-end"&gt;Total&lt;/th&gt;
+                            &lt;th class="text-end"&gt;Advance Paid&lt;/th&gt;
+                            &lt;th class="text-center"&gt;Status&lt;/th&gt;
+                            &lt;th&gt;Date&lt;/th&gt;&lt;th&gt;&lt;/th&gt;
+                        &lt;/tr&gt;
+                    &lt;/thead&gt;
+                    &lt;tbody&gt;
+                        @foreach (var order in Model)
+                        {
+                            var badgeClass = order.OrderStatus switch
+                            {
+                                "Approved" =&gt; "badge-approved",
+                                "Rejected" =&gt; "badge-rejected",
+                                _ =&gt; "badge-pending"
+                            };
+                            &lt;tr data-order-id="@order.OrderId" data-status="@order.OrderStatus"&gt;
+                                &lt;td&gt;&lt;strong&gt;@order.OrderId&lt;/strong&gt;&lt;/td&gt;
+                                &lt;td&gt;@order.CustomerName&lt;/td&gt;
+                                &lt;td&gt;@order.ItemName&lt;/td&gt;
+                                &lt;td class="text-center"&gt;@order.Quantity&lt;/td&gt;
+                                &lt;td class="text-end"&gt;@order.UnitPrice.ToString("N2")&lt;/td&gt;
+                                &lt;td class="text-end fw-bold"&gt;@order.TotalAmount.ToString("N2")&lt;/td&gt;
+                                &lt;td class="text-end"&gt;@order.AdvancePaid.ToString("N2")&lt;/td&gt;
+                                &lt;td class="text-center status-cell"&gt;
+                                    @if (order.OrderStatus == "Pending")
+                                    {
+                                        &lt;span class="badge badge-pending"&gt;
+                                            &lt;span class="spinner-border spinner-border-sm me-1"
+                                                  style="width:0.7rem;height:0.7rem;"&gt;&lt;/span&gt;
+                                            Processing...
+                                        &lt;/span&gt;
+                                    }
+                                    else
+                                    {
+                                        &lt;span class="badge @badgeClass"&gt;@order.OrderStatus&lt;/span&gt;
+                                    }
+                                &lt;/td&gt;
+                                &lt;td&gt;&lt;small&gt;@order.OrderDate.ToString("dd-MMM-yyyy HH:mm")&lt;/small&gt;&lt;/td&gt;
+                                &lt;td&gt;
+                                    &lt;a asp-action="Details" asp-route-id="@order.OrderId"
+                                       class="btn btn-sm btn-outline-info"&gt;
+                                        &lt;i class="bi bi-eye"&gt;&lt;/i&gt;
+                                    &lt;/a&gt;
+                                &lt;/td&gt;
+                            &lt;/tr&gt;
+                        }
+                    &lt;/tbody&gt;
+                &lt;/table&gt;
+            &lt;/div&gt;
+        }
+    &lt;/div&gt;
+&lt;/div&gt;
+
+@section Scripts {
+    &lt;style&gt;
+        .spinner-icon { animation: spin 2s linear infinite; }
+        @@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    &lt;/style&gt;
+
+    &lt;script&gt;
+        (function () {
+            const CYCLE_SECONDS = 15;
+            let elapsed = 0;
+            let processing = false;
+
+            const progressBar = document.getElementById('progressBar');
+            const countdown = document.getElementById('countdown');
+            const hasPending = document.querySelectorAll('tr[data-status="Pending"]').length &gt; 0;
+
+            if (!hasPending || !progressBar || !countdown) return;
+
+            const timer = setInterval(function () {
+                elapsed++;
+                if (elapsed &gt;= CYCLE_SECONDS) {
+                    clearInterval(timer);
+                    if (!processing) {
+                        processing = true;
+                        progressBar.style.width = '100%';
+                        progressBar.classList.remove('bg-warning');
+                        progressBar.classList.add('bg-info');
+                        progressBar.classList.remove('progress-bar-animated');
+                        countdown.textContent = 'Processing...';
+
+                        // Call server to process pending orders
+                        fetch('/api/orders/process', { method: 'POST' })
+                            .then(function (r) { return r.json(); })
+                            .then(function (result) {
+                                var total = (result.approved || 0) + (result.rejected || 0);
+                                progressBar.classList.remove('bg-info');
+                                progressBar.classList.add('bg-success');
+                                countdown.textContent = total &gt; 0
+                                    ? (total + ' order(s) processed!') : 'No pending orders';
+                                setTimeout(function () { location.reload(); }, 1500);
+                            })
+                            .catch(function () {
+                                countdown.textContent = 'Retrying...';
+                                setTimeout(function () { location.reload(); }, 1500);
+                            });
+                    }
+                    return;
+                }
+                var pct = (elapsed / CYCLE_SECONDS) * 100;
+                progressBar.style.width = pct + '%';
+                var remaining = CYCLE_SECONDS - elapsed;
+                var mins = Math.floor(remaining / 60);
+                var secs = remaining % 60;
+                countdown.textContent = mins + ':' + (secs &lt; 10 ? '0' : '') + secs;
+            }, 1000);
+        })();
+    &lt;/script&gt;
+}
+</pre>
+
+<h3>12e. Views/Order/Create.cshtml — Single Order Form</h3>
+
+<p>The create form shows a live calculation preview of Total Amount and Advance Paid as the user types.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+@model OrderDto
+@{ ViewData["Title"] = "Create Order"; }
+
+&lt;div class="row justify-content-center"&gt;
+    &lt;div class="col-md-7"&gt;
+        &lt;div class="card shadow-sm"&gt;
+            &lt;div class="card-header bg-white"&gt;
+                &lt;h5 class="mb-0"&gt;&lt;i class="bi bi-plus-circle"&gt;&lt;/i&gt; Create New Order&lt;/h5&gt;
+            &lt;/div&gt;
+            &lt;div class="card-body"&gt;
+                &lt;form asp-action="Create" method="post"&gt;
+                    &lt;div class="mb-3"&gt;
+                        &lt;label asp-for="CustomerName" class="form-label"&gt;Customer Name&lt;/label&gt;
+                        &lt;input asp-for="CustomerName" class="form-control" /&gt;
+                        &lt;span asp-validation-for="CustomerName" class="text-danger"&gt;&lt;/span&gt;
+                    &lt;/div&gt;
+                    &lt;div class="mb-3"&gt;
+                        &lt;label asp-for="ItemName" class="form-label"&gt;Item Name&lt;/label&gt;
+                        &lt;input asp-for="ItemName" class="form-control" /&gt;
+                        &lt;span asp-validation-for="ItemName" class="text-danger"&gt;&lt;/span&gt;
+                    &lt;/div&gt;
+                    &lt;div class="row"&gt;
+                        &lt;div class="col-md-6 mb-3"&gt;
+                            &lt;label asp-for="Quantity" class="form-label"&gt;Quantity&lt;/label&gt;
+                            &lt;input asp-for="Quantity" class="form-control" type="number" min="1" value="1" /&gt;
+                        &lt;/div&gt;
+                        &lt;div class="col-md-6 mb-3"&gt;
+                            &lt;label asp-for="UnitPrice" class="form-label"&gt;Unit Price&lt;/label&gt;
+                            &lt;input asp-for="UnitPrice" class="form-control" type="number" step="0.01" /&gt;
+                        &lt;/div&gt;
+                    &lt;/div&gt;
+                    &lt;div class="mb-3"&gt;
+                        &lt;label asp-for="AdvancePaid" class="form-label"&gt;Advance Paid&lt;/label&gt;
+                        &lt;input asp-for="AdvancePaid" class="form-control" type="number" step="0.01" /&gt;
+                    &lt;/div&gt;
+                    &lt;div id="calcPreview" class="alert alert-info d-none mb-3"&gt;
+                        &lt;div class="row text-center"&gt;
+                            &lt;div class="col-6"&gt;
+                                &lt;small class="text-muted"&gt;Total Amount&lt;/small&gt;
+                                &lt;div class="fw-bold" id="totalAmount"&gt;--&lt;/div&gt;
+                            &lt;/div&gt;
+                            &lt;div class="col-6"&gt;
+                                &lt;small class="text-muted"&gt;Advance Paid&lt;/small&gt;
+                                &lt;div class="fw-bold" id="advanceDisplay"&gt;--&lt;/div&gt;
+                            &lt;/div&gt;
+                        &lt;/div&gt;
+                    &lt;/div&gt;
+                    &lt;div class="d-flex gap-2"&gt;
+                        &lt;button type="submit" class="btn btn-primary"&gt;
+                            &lt;i class="bi bi-check-lg"&gt;&lt;/i&gt; Submit Order&lt;/button&gt;
+                        &lt;a asp-action="Index" class="btn btn-outline-secondary"&gt;Cancel&lt;/a&gt;
+                    &lt;/div&gt;
+                &lt;/form&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+    &lt;/div&gt;
+&lt;/div&gt;
+
+@section Scripts {
+    &lt;script&gt;
+        document.addEventListener('input', function () {
+            const qty = parseFloat(document.querySelector('[name="Quantity"]').value) || 0;
+            const price = parseFloat(document.querySelector('[name="UnitPrice"]').value) || 0;
+            const advance = parseFloat(document.querySelector('[name="AdvancePaid"]').value) || 0;
+            const total = qty * price;
+            const preview = document.getElementById('calcPreview');
+            if (total &gt; 0) {
+                preview.classList.remove('d-none');
+                document.getElementById('totalAmount').textContent = total.toFixed(2);
+                document.getElementById('advanceDisplay').textContent = advance.toFixed(2);
+            } else { preview.classList.add('d-none'); }
+        });
+    &lt;/script&gt;
+}
+</pre>
+
+<h3>12f. Views/Order/BatchCreate.cshtml — Batch Order Form</h3>
+
+<p>Users can dynamically add/remove order rows and submit them all at once.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+@{ ViewData["Title"] = "Batch Create Orders"; }
+
+&lt;div class="row justify-content-center"&gt;
+    &lt;div class="col-md-10"&gt;
+        &lt;div class="card shadow-sm"&gt;
+            &lt;div class="card-header bg-white d-flex justify-content-between"&gt;
+                &lt;h5 class="mb-0"&gt;&lt;i class="bi bi-stack"&gt;&lt;/i&gt; Batch Create Orders&lt;/h5&gt;
+                &lt;button type="button" class="btn btn-sm btn-success" id="addRow"&gt;
+                    &lt;i class="bi bi-plus-lg"&gt;&lt;/i&gt; Add Order Row&lt;/button&gt;
+            &lt;/div&gt;
+            &lt;div class="card-body"&gt;
+                &lt;form asp-action="BatchCreate" method="post"&gt;
+                    &lt;table class="table align-middle" id="ordersTable"&gt;
+                        &lt;thead class="table-light"&gt;
+                            &lt;tr&gt;
+                                &lt;th&gt;#&lt;/th&gt;&lt;th&gt;Customer&lt;/th&gt;&lt;th&gt;Item&lt;/th&gt;
+                                &lt;th&gt;Qty&lt;/th&gt;&lt;th&gt;Unit Price&lt;/th&gt;
+                                &lt;th&gt;Advance&lt;/th&gt;&lt;th&gt;Total&lt;/th&gt;&lt;th&gt;&lt;/th&gt;
+                            &lt;/tr&gt;
+                        &lt;/thead&gt;
+                        &lt;tbody id="orderRows"&gt;&lt;/tbody&gt;
+                    &lt;/table&gt;
+                    &lt;div class="d-flex gap-2 mt-3"&gt;
+                        &lt;button type="submit" class="btn btn-primary" id="submitBtn" disabled&gt;
+                            &lt;i class="bi bi-check-lg"&gt;&lt;/i&gt; Submit All Orders&lt;/button&gt;
+                        &lt;a asp-action="Index" class="btn btn-outline-secondary"&gt;Cancel&lt;/a&gt;
+                    &lt;/div&gt;
+                &lt;/form&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+    &lt;/div&gt;
+&lt;/div&gt;
+
+@section Scripts {
+    &lt;script&gt;
+        let rowIndex = 0;
+        function addRow() {
+            const i = rowIndex++;
+            const tr = document.createElement('tr');
+            tr.id = 'row-' + i;
+            tr.innerHTML = `
+                &lt;td class="fw-bold"&gt;${i+1}&lt;/td&gt;
+                &lt;td&gt;&lt;input name="orders[${i}].CustomerName" class="form-control form-control-sm"
+                     required placeholder="Customer" /&gt;&lt;/td&gt;
+                &lt;td&gt;&lt;input name="orders[${i}].ItemName" class="form-control form-control-sm"
+                     required placeholder="Item" /&gt;&lt;/td&gt;
+                &lt;td&gt;&lt;input name="orders[${i}].Quantity" type="number" min="1" value="1"
+                     class="form-control form-control-sm qty" data-row="${i}"
+                     required style="width:70px" /&gt;&lt;/td&gt;
+                &lt;td&gt;&lt;input name="orders[${i}].UnitPrice" type="number" step="0.01" min="0.01"
+                     class="form-control form-control-sm price" data-row="${i}"
+                     required style="width:110px" /&gt;&lt;/td&gt;
+                &lt;td&gt;&lt;input name="orders[${i}].AdvancePaid" type="number" step="0.01" min="0"
+                     value="0" class="form-control form-control-sm advance" data-row="${i}"
+                     required style="width:110px" /&gt;&lt;/td&gt;
+                &lt;td class="fw-bold" id="total-${i}"&gt;0.00&lt;/td&gt;
+                &lt;td&gt;&lt;button type="button" class="btn btn-sm btn-outline-danger remove-row"
+                     data-row="${i}"&gt;&lt;i class="bi bi-trash"&gt;&lt;/i&gt;&lt;/button&gt;&lt;/td&gt;`;
+            document.getElementById('orderRows').appendChild(tr);
+            document.getElementById('submitBtn').disabled = false;
+        }
+        document.getElementById('addRow').addEventListener('click', addRow);
+        document.getElementById('ordersTable').addEventListener('input', function(e) {
+            const r = e.target.dataset.row;
+            if (r === undefined) return;
+            const qty = parseFloat(document.querySelector('.qty[data-row="'+r+'"]')?.value)||0;
+            const price = parseFloat(document.querySelector('.price[data-row="'+r+'"]')?.value)||0;
+            document.getElementById('total-'+r).textContent = (qty*price).toFixed(2);
+        });
+        document.getElementById('ordersTable').addEventListener('click', function(e) {
+            const btn = e.target.closest('.remove-row');
+            if (btn) {
+                document.getElementById('row-'+btn.dataset.row)?.remove();
+                document.getElementById('submitBtn').disabled =
+                    document.querySelectorAll('#orderRows tr').length === 0;
+            }
+        });
+        addRow(); // Start with one row
+    &lt;/script&gt;
+}
+</pre>
+
+<h3>12g. Views/Order/Details.cshtml — Order Details View</h3>
+
+<p>Shows full order details with the 35% advance check result.</p>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px; overflow-x:auto;">
+@model Order
+@{
+    ViewData["Title"] = $"Order #{Model.OrderId}";
+    var required = Model.TotalAmount * 0.35m;
+    var badgeClass = Model.OrderStatus switch
+    {
+        "Approved" =&gt; "badge-approved",
+        "Rejected" =&gt; "badge-rejected",
+        _ =&gt; "badge-pending"
+    };
+    var meetsRequirement = Model.AdvancePaid &gt;= required;
+}
+
+&lt;div class="row justify-content-center"&gt;
+    &lt;div class="col-md-7"&gt;
+        &lt;div class="card shadow-sm"&gt;
+            &lt;div class="card-header bg-white d-flex justify-content-between"&gt;
+                &lt;h5 class="mb-0"&gt;&lt;i class="bi bi-receipt"&gt;&lt;/i&gt; Order #@Model.OrderId&lt;/h5&gt;
+                &lt;span class="badge @badgeClass fs-6"&gt;@Model.OrderStatus&lt;/span&gt;
+            &lt;/div&gt;
+            &lt;div class="card-body"&gt;
+                &lt;table class="table table-borderless mb-0"&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Customer&lt;/th&gt;&lt;td&gt;@Model.CustomerName&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Item&lt;/th&gt;&lt;td&gt;@Model.ItemName&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Quantity&lt;/th&gt;&lt;td&gt;@Model.Quantity&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Unit Price&lt;/th&gt;&lt;td&gt;@Model.UnitPrice.ToString("N2")&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Total Amount&lt;/th&gt;
+                        &lt;td class="fw-bold fs-5"&gt;@Model.TotalAmount.ToString("N2")&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Advance Paid&lt;/th&gt;
+                        &lt;td class="@(meetsRequirement ? "text-success" : "text-danger") fw-bold"&gt;
+                            @Model.AdvancePaid.ToString("N2")&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;35% Required&lt;/th&gt;
+                        &lt;td&gt;@required.ToString("N2")&lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Advance Check&lt;/th&gt;
+                        &lt;td&gt;
+                            @if (meetsRequirement)
+                            { &lt;span class="text-success"&gt;&lt;i class="bi bi-check-circle-fill"&gt;&lt;/i&gt;
+                                Advance &gt;= 35% - Meets requirement&lt;/span&gt; }
+                            else
+                            { &lt;span class="text-danger"&gt;&lt;i class="bi bi-x-circle-fill"&gt;&lt;/i&gt;
+                                Advance &lt; 35% - Does not meet requirement&lt;/span&gt; }
+                        &lt;/td&gt;&lt;/tr&gt;
+                    &lt;tr&gt;&lt;th class="text-muted"&gt;Order Date&lt;/th&gt;
+                        &lt;td&gt;@Model.OrderDate.ToString("dd-MMM-yyyy HH:mm:ss")&lt;/td&gt;&lt;/tr&gt;
+                &lt;/table&gt;
+            &lt;/div&gt;
+            &lt;div class="card-footer bg-white"&gt;
+                &lt;a asp-action="Index" class="btn btn-outline-secondary btn-sm"&gt;
+                    &lt;i class="bi bi-arrow-left"&gt;&lt;/i&gt; Back to Orders&lt;/a&gt;
+            &lt;/div&gt;
+        &lt;/div&gt;
+    &lt;/div&gt;
+&lt;/div&gt;
+</pre>
+
+<hr/>
+
+<h2>Step 13: Create Migration and Update Database</h2>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px;">
+<span style="color:#6a9955;"># Create migration (includes both Orders table and TickerQ tables)</span>
+dotnet ef migrations add InitialCreate --context AppDbContext
+
+<span style="color:#6a9955;"># Apply migration to SQL Server</span>
+dotnet ef database update --context AppDbContext
+</pre>
+
+<p>This single migration creates:</p>
+<ul>
+  <li><code>dbo.Orders</code> — Your application order data</li>
+  <li><code>ticker.CronTickers</code> — TickerQ cron job definitions</li>
+  <li><code>ticker.TimeTickers</code> — TickerQ time-based jobs</li>
+  <li><code>ticker.CronTickerOccurrences</code> — TickerQ cron execution history</li>
+</ul>
+
+<h2>Step 14: Run the Application</h2>
+
+<pre style="background:#1e1e1e; color:#d4d4d4; padding:15px; border-radius:6px;">
+dotnet run
+</pre>
+
+<p>The browser will open automatically at <code>http://localhost:5025</code>. You will see the Order Dashboard.</p>
+
+<hr/>
+
+<h2>How It Works — End to End</h2>
+
+<ol>
+  <li><strong>Create Orders:</strong> Use the "New Order" or "Batch Orders" navigation to submit orders. Each order is saved with <code>Status = Pending</code>.</li>
+  <li><strong>Progress Bar Appears:</strong> On the Index page, a TickerQ progress bar starts a 15-second countdown with an animated striped bar.</li>
+  <li><strong>Timer Completes:</strong> When the countdown reaches 0, the UI calls <code>POST /api/orders/process</code>.</li>
+  <li><strong>Server Processes:</strong> The <code>OrderProcessingService</code> reads all Pending orders and applies the 35% advance rule:
+    <ul>
+      <li>If <code>AdvancePaid &gt;= 35% of TotalAmount</code> → Status changed to <strong>Approved</strong></li>
+      <li>If <code>AdvancePaid &lt; 35% of TotalAmount</code> → Status changed to <strong>Rejected</strong></li>
+    </ul>
+  </li>
+  <li><strong>UI Updates:</strong> The progress bar turns green, shows "X order(s) processed!", and the page reloads to show updated statuses.</li>
+  <li><strong>Subsequent Scans:</strong> Approved and Rejected orders are skipped — only Pending orders are processed.</li>
+</ol>
+
+<h3>Example</h3>
+
+<table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse; width:100%;">
+  <thead style="background-color:#f8f9fa;">
+    <tr><th>Order</th><th>Total</th><th>35% Required</th><th>Advance Paid</th><th>Result</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Laptop (1 x 500,000)</td>
+      <td>500,000.00</td>
+      <td>175,000.00</td>
+      <td style="color:green;">200,000.00</td>
+      <td><span style="background:#198754; color:white; padding:3px 10px; border-radius:4px;">Approved</span></td>
+    </tr>
+    <tr>
+      <td>Bulb (200 x 500)</td>
+      <td>100,000.00</td>
+      <td>35,000.00</td>
+      <td style="color:red;">500.00</td>
+      <td><span style="background:#dc3545; color:white; padding:3px 10px; border-radius:4px;">Rejected</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<hr/>
+
+<h2>Conclusion</h2>
+
+<p>In this article, we built a complete <strong>Order Processing Application</strong> using ASP.NET Core 9 with TickerQ. We demonstrated:</p>
+
+<ul>
+  <li>How to integrate <strong>TickerQ</strong> with <strong>Entity Framework Core</strong> and <strong>SQL Server</strong> for persistent job scheduling.</li>
+  <li>How to use the <code>[TickerFunction]</code> attribute for source-generated function discovery.</li>
+  <li>How to register <strong>CronTickerEntity</strong> for recurring scheduled execution.</li>
+  <li>How to build a responsive <strong>Razor Views UI</strong> with Bootstrap 5, including a real-time progress bar that triggers server-side processing.</li>
+  <li>How to apply business rules (35% advance validation) in a shared service consumed by both the background ticker and the API.</li>
+</ul>
+
+<p>TickerQ provides a modern, compile-time-safe, and persistence-backed alternative to traditional background job approaches in .NET — making it an excellent choice for applications that need reliable scheduled task execution.</p>

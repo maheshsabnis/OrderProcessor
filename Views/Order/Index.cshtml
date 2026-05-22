@@ -1,0 +1,257 @@
+@model List<Order>
+@{
+    ViewData["Title"] = "Orders";
+    var statusCounts = ViewBag.StatusCounts as Dictionary<string, int>;
+    var currentStatus = ViewBag.CurrentStatus as string;
+    var hasPending = statusCounts != null && statusCounts["Pending"] > 0;
+}
+
+@if (hasPending)
+{
+    <div class="card border-warning mb-4 shadow-sm">
+        <div class="card-body py-3">
+            <div class="d-flex align-items-center mb-2">
+                <i class="bi bi-gear-wide-connected fs-4 text-warning me-2 spinner-icon"></i>
+                <div>
+                    <strong>TickerQ Order Processing</strong>
+                    <span class="text-muted ms-2">
+                        <span id="pendingCount">@statusCounts!["Pending"]</span> pending order(s) awaiting processing
+                    </span>
+                </div>
+                <div class="ms-auto text-end">
+                    <small class="text-muted">Next scan in: </small>
+                    <span class="badge bg-warning text-dark fs-6" id="countdown">--:--</span>
+                </div>
+            </div>
+            <div class="progress" style="height: 8px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated bg-warning"
+                     id="progressBar" role="progressbar" style="width: 0%"></div>
+            </div>
+            <small class="text-muted mt-1 d-block">
+                TickerQ scans every 15 seconds. Orders with Advance &gt;= 35% of Total will be Approved, otherwise Rejected.
+            </small>
+        </div>
+    </div>
+}
+
+<div class="row mb-4">
+    <div class="col-md-3">
+        <div class="card stat-card all shadow-sm">
+            <div class="card-body py-2">
+                <div class="d-flex justify-content-between align-items-center">
+                    <div>
+                        <div class="text-muted small">Total</div>
+                        <div class="fs-4 fw-bold">@statusCounts!["All"]</div>
+                    </div>
+                    <i class="bi bi-collection fs-2 text-primary"></i>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card stat-card pending shadow-sm">
+            <div class="card-body py-2">
+                <div class="d-flex justify-content-between align-items-center">
+                    <div>
+                        <div class="text-muted small">Pending</div>
+                        <div class="fs-4 fw-bold">@statusCounts!["Pending"]</div>
+                    </div>
+                    <i class="bi bi-clock-history fs-2 text-warning"></i>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card stat-card approved shadow-sm">
+            <div class="card-body py-2">
+                <div class="d-flex justify-content-between align-items-center">
+                    <div>
+                        <div class="text-muted small">Approved</div>
+                        <div class="fs-4 fw-bold">@statusCounts!["Approved"]</div>
+                    </div>
+                    <i class="bi bi-check-circle fs-2 text-success"></i>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card stat-card rejected shadow-sm">
+            <div class="card-body py-2">
+                <div class="d-flex justify-content-between align-items-center">
+                    <div>
+                        <div class="text-muted small">Rejected</div>
+                        <div class="fs-4 fw-bold">@statusCounts!["Rejected"]</div>
+                    </div>
+                    <i class="bi bi-x-circle fs-2 text-danger"></i>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card shadow-sm">
+    <div class="card-header bg-white d-flex justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-table"></i> Orders</h5>
+        <div>
+            @foreach (var s in new[] { "All", "Pending", "Approved", "Rejected" })
+            {
+                <a asp-action="Index" asp-route-status="@s"
+                   class="btn btn-sm @(currentStatus == s ? "btn-primary" : "btn-outline-secondary") me-1">
+                    @s
+                </a>
+            }
+        </div>
+    </div>
+    <div class="card-body p-0">
+        @if (Model.Count == 0)
+        {
+            <div class="text-center py-5 text-muted">
+                <i class="bi bi-inbox fs-1"></i>
+                <p class="mt-2">No orders found.</p>
+                <a asp-action="Create" class="btn btn-primary btn-sm">Create First Order</a>
+            </div>
+        }
+        else
+        {
+            <div class="table-responsive">
+                <table class="table table-hover mb-0 align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th>#</th>
+                            <th>Customer</th>
+                            <th>Item</th>
+                            <th class="text-center">Qty</th>
+                            <th class="text-end">Unit Price</th>
+                            <th class="text-end">Total</th>
+                            <th class="text-end">Advance Paid</th>
+                            <th class="text-center">Status</th>
+                            <th>Date</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody id="ordersBody">
+                        @foreach (var order in Model)
+                        {
+                            var badgeClass = order.OrderStatus switch
+                            {
+                                "Approved" => "badge-approved",
+                                "Rejected" => "badge-rejected",
+                                _ => "badge-pending"
+                            };
+                            <tr data-order-id="@order.OrderId" data-status="@order.OrderStatus">
+                                <td><strong>@order.OrderId</strong></td>
+                                <td>@order.CustomerName</td>
+                                <td>@order.ItemName</td>
+                                <td class="text-center">@order.Quantity</td>
+                                <td class="text-end">@order.UnitPrice.ToString("N2")</td>
+                                <td class="text-end fw-bold">@order.TotalAmount.ToString("N2")</td>
+                                <td class="text-end">@order.AdvancePaid.ToString("N2")</td>
+                                <td class="text-center status-cell">
+                                    @if (order.OrderStatus == "Pending")
+                                    {
+                                        <span class="badge badge-pending">
+                                            <span class="spinner-border spinner-border-sm me-1" style="width:0.7rem;height:0.7rem;"></span>
+                                            Processing...
+                                        </span>
+                                    }
+                                    else
+                                    {
+                                        <span class="badge @badgeClass">@order.OrderStatus</span>
+                                    }
+                                </td>
+                                <td><small>@order.OrderDate.ToString("dd-MMM-yyyy HH:mm")</small></td>
+                                <td>
+                                    <a asp-action="Details" asp-route-id="@order.OrderId"
+                                       class="btn btn-sm btn-outline-info">
+                                        <i class="bi bi-eye"></i>
+                                    </a>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </div>
+</div>
+
+@section Scripts {
+    <style>
+        .spinner-icon {
+            animation: spin 2s linear infinite;
+        }
+        @@keyframes spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .status-fade {
+            animation: fadeHighlight 1.5s ease;
+        }
+        @@keyframes fadeHighlight {
+            0% { background-color: #fff3cd; }
+            100% { background-color: transparent; }
+        }
+    </style>
+
+    <script>
+        (function () {
+            const CYCLE_SECONDS = 15; // 15 seconds
+            let elapsed = 0;
+            let processing = false;
+
+            const progressBar = document.getElementById('progressBar');
+            const countdown = document.getElementById('countdown');
+            const hasPending = document.querySelectorAll('tr[data-status="Pending"]').length > 0;
+
+            if (!hasPending || !progressBar || !countdown) return;
+
+            // Countdown timer - ticks every second
+            const timer = setInterval(function () {
+                elapsed++;
+
+                // When 2-minute cycle completes, trigger server-side processing
+                if (elapsed >= CYCLE_SECONDS) {
+                    clearInterval(timer);
+                    if (!processing) {
+                        processing = true;
+                        progressBar.style.width = '100%';
+                        progressBar.classList.remove('bg-warning');
+                        progressBar.classList.add('bg-info');
+                        progressBar.classList.remove('progress-bar-animated');
+                        countdown.textContent = 'Processing...';
+
+                        // Call the server to process pending orders NOW
+                        fetch('/api/orders/process', { method: 'POST' })
+                            .then(function (r) { return r.json(); })
+                            .then(function (result) {
+                                var total = (result.approved || result.Approved || 0)
+                                          + (result.rejected || result.Rejected || 0);
+                                progressBar.classList.remove('bg-info');
+                                progressBar.classList.add('bg-success');
+                                countdown.textContent = total > 0
+                                    ? (total + ' order(s) processed!')
+                                    : 'No pending orders';
+
+                                // Reload page after brief delay to show updated statuses
+                                setTimeout(function () { location.reload(); }, 1500);
+                            })
+                            .catch(function () {
+                                countdown.textContent = 'Retrying...';
+                                setTimeout(function () { location.reload(); }, 1500);
+                            });
+                    }
+                    return;
+                }
+
+                // Update progress bar and countdown
+                var pct = (elapsed / CYCLE_SECONDS) * 100;
+                progressBar.style.width = pct + '%';
+
+                var remaining = CYCLE_SECONDS - elapsed;
+                var mins = Math.floor(remaining / 60);
+                var secs = remaining % 60;
+                countdown.textContent = mins + ':' + (secs < 10 ? '0' : '') + secs;
+            }, 1000);
+        })();
+    </script>
+}
